@@ -15,13 +15,16 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import imageio
 import numpy as np
 import torch
 
 from vla.models.base_vla import BaseVLA
+
+if TYPE_CHECKING:
+    from .pipetting_evaluation import PipettingEvaluation
 
 log = logging.getLogger(__name__)
 
@@ -34,12 +37,16 @@ class RolloutEvaluator:
         max_steps: int = 500,
         video_dir: str | Path | None = None,
         video_fps: int = 30,
+        pipetting_evaluation: PipettingEvaluation | None = None,
     ):
         self.env = env
         self.n_episodes = n_episodes
         self.max_steps = max_steps
         self.video_dir = Path(video_dir) if video_dir else None
         self.video_fps = video_fps
+        self.pipetting_evaluation = pipetting_evaluation
+        if pipetting_evaluation is not None and env.unwrapped.cfg.auto_reset:
+            raise ValueError("Pipetting evaluation requires auto_reset=False to score the final observation")
         if self.video_dir is not None:
             self.video_dir.mkdir(parents=True, exist_ok=True)
 
@@ -66,6 +73,8 @@ class RolloutEvaluator:
             batch_size = min(num_envs, self.n_episodes - batch_start)
             policy.reset()
             obs, _ = self.env.reset()
+            if self.pipetting_evaluation is not None:
+                self.pipetting_evaluation.reset_batch(self.env.unwrapped.obs_buf, batch_size)
 
             active = torch.zeros(num_envs, dtype=torch.bool)
             active[:batch_size] = True
@@ -112,16 +121,22 @@ class RolloutEvaluator:
                             f"episode {batch_start}, step {t}"
                         )
 
-                    # Matterix auto-resets individual completed envs. Keep those
-                    # reset envs stationary while the rest of the batch finishes.
+                    # Keep finished and unused envs stationary until the next batch.
                     action = self._hold_inactive_envs(action, obs["state"], active)
                     obs, _, terminated, truncated, _ = self.env.step(action)
 
                     batch_lengths[active] += 1
                     terminated_vec = self._done_vector(terminated, num_envs)
                     truncated_vec = self._done_vector(truncated, num_envs)
-                    just_finished = active & (terminated_vec | truncated_vec)
-                    batch_success[just_finished] = terminated_vec[just_finished]
+                    if self.pipetting_evaluation is not None:
+                        just_finished, success = self.pipetting_evaluation.record_step(
+                            self.env.unwrapped.obs_buf, active, terminated_vec, truncated_vec,
+                            t + 1, at_step_limit=t + 1 == self.max_steps,
+                        )
+                    else:
+                        just_finished = active & (terminated_vec | truncated_vec)
+                        success = terminated_vec
+                    batch_success[just_finished] = success[just_finished]
                     active[just_finished] = False
                     if not bool(active.any()):
                         break
@@ -134,12 +149,15 @@ class RolloutEvaluator:
             successes.extend(batch_success[:batch_size].float().tolist())
             lengths.extend(batch_lengths[:batch_size].tolist())
 
-        return {
+        metrics = {
             "success_rate": float(np.mean(successes)) if successes else 0.0,
             "episode_length": float(np.mean(lengths)) if lengths else 0.0,
             "n_episodes": float(len(successes)),
             "num_envs": float(num_envs),
         }
+        if self.pipetting_evaluation is not None:
+            metrics.update(self.pipetting_evaluation.metrics())
+        return metrics
 
     def _render_batch(self, num_envs: int) -> np.ndarray | None:
         render_all = getattr(self.env, "render_all", None)

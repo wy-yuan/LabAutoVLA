@@ -96,6 +96,11 @@ class MatterixBaseEnvCfg:
     """
 
     # environment settings
+    auto_reset: bool = True
+    """Reset finished environments in step(). Disable for synchronous RL collectors
+    that need the terminal observation and reset the whole batch explicitly.
+    """
+
     scene: InteractiveSceneCfg = MISSING
     """Scene settings.
 

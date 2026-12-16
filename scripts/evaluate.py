@@ -23,9 +23,11 @@ Evaluate another model/task config:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -72,7 +74,7 @@ def _launch_sim_app():
     return simulation_app
 
 
-def _build_env(cfg: DictConfig):
+def _build_env(cfg: DictConfig, *, preserve_terminal_observation: bool = False):
     """Build and wrap the simulation env used by the rollout evaluator."""
     import gymnasium as gym
     import matterix_tasks  # noqa: F401 - registers envs
@@ -85,6 +87,8 @@ def _build_env(cfg: DictConfig):
     if num_envs <= 0:
         raise ValueError(f"eval.num_envs must be positive, got {num_envs}")
     env_cfg = parse_env_cfg(cfg.task.id, device=cfg.device, num_envs=num_envs)
+    if preserve_terminal_observation:
+        env_cfg.auto_reset = False
 
     log = logging.getLogger(__name__)
     log.info(
@@ -225,13 +229,16 @@ def main(cfg: DictConfig) -> None:
     _configure_logging()
     log = logging.getLogger(__name__)
 
-    Path(cfg.output_dir).mkdir(parents=True, exist_ok=True)
+    output_dir = Path(cfg.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
     log.info("Evaluation config:\n%s", OmegaConf.to_yaml(cfg))
+    track_stages = (cfg.task.id == "LabAuto-Test-Pipetting-Franka-v1"
+                    and cfg.eval.get("track_pipetting_stages", True))
 
     _launch_sim_app()
     env = None
     try:
-        env = _build_env(cfg)
+        env = _build_env(cfg, preserve_terminal_observation=track_stages)
         obs, _ = env.reset()
         action_dim = _infer_action_dim(env)
         vla = _build_policy(cfg, obs, action_dim)
@@ -239,14 +246,32 @@ def main(cfg: DictConfig) -> None:
 
         from vla.training.evaluator import RolloutEvaluator
 
-        evaluator = RolloutEvaluator(
-            env=env,
-            n_episodes=cfg.eval.n_episodes,
-            max_steps=cfg.eval.max_steps,
-            video_dir=Path(cfg.output_dir) / "eval_videos",
-            video_fps=cfg.dataset.fps,
-        )
-        metrics = evaluator.run(vla, step=0)
+        with ExitStack() as stack:
+            pipetting_evaluation = None
+            if track_stages:
+                from vla.training.pipetting_evaluation import PipettingEvaluation
+                from vla.training.pipetting_reward import PipettingReward, PipettingRewardConfig
+
+                reward_options = cfg.eval.get("stage_reward", {})
+                reward = PipettingReward.from_env(
+                    env.unwrapped, PipettingRewardConfig(**reward_options),
+                )
+                step_log = stack.enter_context((output_dir / "stage_steps.jsonl").open("w", encoding="utf-8"))
+                pipetting_evaluation = PipettingEvaluation(reward, step_log)
+            evaluator = RolloutEvaluator(
+                env=env,
+                n_episodes=cfg.eval.n_episodes,
+                max_steps=cfg.eval.max_steps,
+                video_dir=output_dir / "eval_videos",
+                video_fps=cfg.dataset.fps,
+                pipetting_evaluation=pipetting_evaluation,
+            )
+            metrics = evaluator.run(vla, step=0)
+        if pipetting_evaluation is not None:
+            report_path = output_dir / "stage_summary.json"
+            report = pipetting_evaluation.report(metrics)
+            report_path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+            print(f"[evaluate] saved {report_path} and {output_dir / 'stage_steps.jsonl'}", flush=True)
         log.info("Evaluation metrics: %s", metrics)
         print(f"[evaluate] metrics: {metrics}", flush=True)
     finally:

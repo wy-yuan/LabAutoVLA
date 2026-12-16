@@ -10,8 +10,8 @@ Examples
 Behavior cloning on SmolVLA:
     python scripts/train.py mode=bc model=smolvla task=pipetting
 
-RL fine-tune (placeholder — not yet implemented):
-    python scripts/train.py mode=rl model=smolvla task=pipetting
+FPO RL fine-tune from a local BC checkpoint:
+    python scripts/train.py mode=rl mode.bc_ckpt=outputs/YOUR_RUN/ckpt_step080000
 
 Override anything from the CLI:
     python scripts/train.py mode.batch_size=32 mode.optim.lr=5e-5

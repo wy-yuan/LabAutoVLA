@@ -11,6 +11,7 @@
 defaults:
   - model: smolvla
   - task: pipetting
+  - reward@eval.stage_reward: pipetting
   - _self_
 
 device: "cuda:0"
@@ -19,6 +20,7 @@ eval:
   n_episodes: 20
   num_envs: 5
   max_steps: 1300
+  track_pipetting_stages: true  # Standalone evaluate.py writes a step trace and episode report.
 
 dataset:
   # root: data/datasets/pipetting_v6_action_hold_ep50
