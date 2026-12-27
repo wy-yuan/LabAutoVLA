@@ -9,18 +9,21 @@ device: cuda:0
 seed: 42
 bc_ckpt: null                # REQUIRED: local fine-tuned checkpoint with processors
 resume_from: null            # FPO checkpoint dir; restores actor/critic/optimizers
-num_envs: 2
+num_envs: 16
 max_steps: 1300              # control steps per episode, not flow integration steps
 execute_steps: null          # null: checkpoint n_action_steps; preserves chunk size
 total_env_steps: 200000      # active training transitions; final batch can overshoot
-mc_samples: 2               # fixed CFM noise/time draws per sampled chunk
+mc_samples: 4               # fixed CFM noise/time draws per sampled chunk
 gamma: 0.999                 # per CONTROL step; chunk discount is gamma**duration
 gae_lambda: 0.99             # per control step; chunk trace uses lambda**duration
 clip_ratio: 0.2
-loss_scale: 1.0              # multiplies old-new dimension-mean CFM loss in exp()
+loss_scale: 10.0              # multiplies old-new dimension-mean CFM loss in exp()
 target_ratio_divergence: 0.02 # proxy early stop; NOT exact policy KL; <=0 disables
+fpo_loss_window: executed    # CFM loss over executed steps x real action dims; 'full' = whole 100x32 chunk
+bc_anchor_coef: 3.0         # weight of velocity MSE to the frozen BC flow; 0 disables (no reference copy)
+measure_grad_noise: true     # log grad_half_cosine (agreement of two episode halves); ~1 extra actor epoch
 update_epochs: 2
-minibatch_size: 2
+minibatch_size: 32
 train_expert_only: true
 freeze_vision_encoder: true
 critic_hidden_dim: 256
@@ -30,6 +33,6 @@ optim:
   weight_decay: 0.0
   betas: [0.9, 0.999]
   grad_clip: 1.0
-save_every: 10              # rollout/update iterations; also saves at budget end
+save_every: 5              # rollout/update iterations; also saves at budget end
 eval_before_training: true
 eval_every: 5               # same seeds and geometric checker; 0 disables

@@ -14,6 +14,7 @@ from omegaconf import OmegaConf
 from .fpo import ValueCritic, clipped_flow_loss
 from .fpo_policy import SmolVLAFlowActor
 from .fpo_rollout import ChunkCollector
+from .gradient_noise import half_gradient_cosine
 from .pipetting_reward import PipettingReward, PipettingRewardConfig
 
 log = logging.getLogger(__name__)
@@ -35,6 +36,12 @@ def validate_config(cfg):
         raise ValueError("clip_ratio must be in (0,1), loss_scale must be positive")
     if m.optim.lr <= 0 or m.critic_lr <= 0 or m.optim.grad_clip <= 0:
         raise ValueError("Learning rates and gradient clipping must be positive")
+    if m.fpo_loss_window not in ("executed", "full"):
+        raise ValueError("mode.fpo_loss_window must be 'executed' or 'full'")
+    if m.bc_anchor_coef < 0:
+        raise ValueError("mode.bc_anchor_coef must be non-negative")
+    if m.bc_anchor_coef > 0 and not (m.bc_ckpt and (Path(m.bc_ckpt) / "model.safetensors").is_file()):
+        raise ValueError("bc_anchor_coef > 0 needs mode.bc_ckpt (also when resuming): the anchor's reference")
     checkpoint = m.resume_from or m.bc_ckpt
     if not checkpoint or not (Path(checkpoint) / "config.json").is_file():
         raise ValueError("Set mode.bc_ckpt to a local BC checkpoint directory (or mode.resume_from)")
@@ -80,7 +87,31 @@ def build_actor(cfg, checkpoint, obs):
         raise ValueError("use_rotation_6d disagrees with checkpoint preprocessor")
     cfg.model.kwargs = OmegaConf.create(kwargs)
     vla.eval()
-    return SmolVLAFlowActor(vla), int(execute)
+    window = cfg.mode.fpo_loss_window == "executed"
+    actor = SmolVLAFlowActor(vla, loss_steps=int(execute) if window else None,
+                             loss_dims=action_dim if window else None)
+    return actor, int(execute)
+
+
+def shuffled_minibatches(count, size):
+    """Random minibatches of `size`; a remainder of at most size/2 joins the last full one.
+
+    This avoids tiny (e.g. single-sample) minibatches while bounding the largest
+    minibatch at 1.5 * size. A larger remainder stays its own minibatch.
+    """
+    chunks = list(torch.randperm(count).split(size))
+    if len(chunks) > 1 and 2 * len(chunks[-1]) <= size:
+        tail = chunks.pop()
+        chunks[-1] = torch.cat([chunks[-1], tail])
+    return chunks
+
+
+def explained_variance(pred, target):
+    """1 - Var(target - pred) / Var(target): 1 perfect, 0 a constant guess, <0 worse."""
+    var = target.var(unbiased=False)
+    if var <= 1e-12:
+        return None  # constant target: undefined (JSON null, not NaN)
+    return float(1 - (target - pred).var(unbiased=False) / var)
 
 
 def update(actor, critic, actor_optim, critic_optim, data, cfg):
@@ -88,19 +119,26 @@ def update(actor, critic, actor_optim, critic_optim, data, cfg):
     advantage = data["advantage"]
     advantage = (advantage - advantage.mean()) / advantage.std(unbiased=False).clamp_min(1e-8)
     count = len(advantage)
-    # Before ANY update, verify cached draws/preprocessing reproduce behavior loss.
+    # Behavior losses are computed here, before ANY update, from the stored draws:
+    # the policy is still the behavior policy, so the initial ratio is exactly 1.
+    old_loss = torch.empty(count)
     for start in range(0, count, m.minibatch_size):
         idx = torch.arange(start, min(start + m.minibatch_size, count))
         with torch.no_grad():
-            current = actor.losses({k: v[idx] for k, v in data["batch"].items()},
-                                   data["actions"][idx], data["noise"][idx].transpose(0, 1),
-                                   data["time"][idx].transpose(0, 1)).cpu()
-        if not torch.allclose(current, data["old_loss"][idx], rtol=1e-3, atol=1e-4):
-            raise RuntimeError("Behavior loss is not reproducible before update; check dropout/preprocessing")
+            old_loss[idx] = actor.losses({k: v[idx] for k, v in data["batch"].items()},
+                                         data["actions"][idx], data["noise"][idx].transpose(0, 1),
+                                         data["time"][idx].transpose(0, 1)).float().cpu()
+    if not torch.isfinite(old_loss).all():
+        raise FloatingPointError("Non-finite behavior CFM loss")
+    # Critic quality for THIS batch's advantages: the values stored at collection.
+    diagnostics = {"explained_variance": explained_variance(data["values"], data["returns"])}
+    if m.get("measure_grad_noise", False) and "env" in data:
+        diagnostics["grad_half_cosine"] = half_gradient_cosine(actor, data, advantage, m)
+    anchor_coef = float(m.get("bc_anchor_coef", 0.0))
     stats = []
     stop_actor = False
     for _ in range(m.update_epochs):
-        for idx in torch.randperm(count).split(m.minibatch_size):
+        for idx in shuffled_minibatches(count, m.minibatch_size):
             features = data["features"][idx].to(device)
             target = data["returns"][idx].to(device)
             critic_loss = (critic(features) - target).square().mean()
@@ -112,14 +150,23 @@ def update(actor, critic, actor_optim, critic_optim, data, cfg):
             critic_optim.step()
             if stop_actor:
                 continue
-            new_loss = actor.losses({k: v[idx] for k, v in data["batch"].items()},
-                                    data["actions"][idx], data["noise"][idx].transpose(0, 1),
-                                    data["time"][idx].transpose(0, 1))
-            loss, info = clipped_flow_loss(new_loss, data["old_loss"][idx].to(device),
-                                           advantage[idx].to(device), m.clip_ratio, m.loss_scale)
+            out = actor.losses({k: v[idx] for k, v in data["batch"].items()},
+                               data["actions"][idx], data["noise"][idx].transpose(0, 1),
+                               data["time"][idx].transpose(0, 1), anchor=anchor_coef > 0)
+            new_loss, drift = out if anchor_coef > 0 else (out, None)
+            policy_loss, info = clipped_flow_loss(new_loss, old_loss[idx].to(device),
+                                                  advantage[idx].to(device), m.clip_ratio, m.loss_scale)
             if m.target_ratio_divergence > 0 and info["ratio_divergence_proxy"] > m.target_ratio_divergence:
                 stop_actor = True
                 continue
+            loss = policy_loss
+            if drift is not None:
+                # Pull the velocity field back toward the frozen BC flow on the
+                # states/actions just visited: limits CUMULATIVE drift, which
+                # the per-iteration ratio clip cannot see.
+                anchor = drift.mean()
+                loss = policy_loss + anchor_coef * anchor
+                info["bc_anchor"] = float(anchor.detach())
             actor_optim.zero_grad(set_to_none=True)
             loss.backward()
             norm = torch.nn.utils.clip_grad_norm_(
@@ -127,11 +174,15 @@ def update(actor, critic, actor_optim, critic_optim, data, cfg):
                 error_if_nonfinite=True,
             )
             actor_optim.step()
-            stats.append(dict(info, actor_loss=float(loss.detach()), critic_loss=float(critic_loss.detach()),
+            stats.append(dict(info, actor_loss=float(policy_loss.detach()), critic_loss=float(critic_loss.detach()),
                               actor_grad_norm=float(norm)))
+    with torch.no_grad():
+        # Same batch after the critic's epochs: can it fit these returns at all?
+        fitted = critic(data["features"].to(device)).float().cpu()
+    diagnostics["explained_variance_after"] = explained_variance(fitted, data["returns"])
     result = {key: sum(s[key] for s in stats) / len(stats) for key in stats[0]} if stats else {}
     result.update(actor_updates=len(stats), early_stop=stop_actor, samples=count,
-                  advantage_std=float(data["advantage"].std(unbiased=False)))
+                  advantage_std=float(data["advantage"].std(unbiased=False)), **diagnostics)
     return result
 
 
@@ -171,6 +222,8 @@ def run_rl(cfg):
         env = VLAEnvWrapper(gym.make(cfg.task.id, cfg=env_cfg).unwrapped, adapter, cfg.task.prompt)
         obs, _ = env.reset(seed=m.seed)
         actor, execute = build_actor(cfg, checkpoint, obs)
+        if m.bc_anchor_coef > 0:
+            actor.attach_reference(Path(m.bc_ckpt).resolve())
         reward = PipettingReward.from_env(
             env.unwrapped,
             PipettingRewardConfig(**OmegaConf.to_container(m.reward, resolve=True)),
@@ -200,8 +253,9 @@ def run_rl(cfg):
         output = Path(cfg.output_dir)
         output.mkdir(parents=True, exist_ok=True)
         OmegaConf.save(cfg, output / "resolved_fpo.yaml")
-        log.info("FPO: chunk=%d executed=%d envs=%d; reward=GEOMETRIC proxy, no liquid measurement",
-                 actor.vla.cfg.chunk_size, execute, m.num_envs)
+        log.info("FPO: chunk=%d executed=%d envs=%d loss_window=%s bc_anchor_coef=%g; "
+                 "reward=GEOMETRIC proxy, no liquid measurement",
+                 actor.vla.cfg.chunk_size, execute, m.num_envs, m.fpo_loss_window, m.bc_anchor_coef)
         with (output / "metrics.jsonl").open("a") as metric_file:
             def record(values):
                 values = dict(values, iteration=iteration, env_steps=env_steps)

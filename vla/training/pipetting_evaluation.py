@@ -36,7 +36,7 @@ class PipettingEvaluation:
         completed = self.reward.stage.tolist()
         hold = self.reward.hold.tolist()
         conditions_met = info["stage_conditions_met"].tolist()
-        error_keys = ("position_error_m", "xy_error_m", "orientation_error_rad")
+        error_keys = ("position_error_m", "xy_error_m", "orientation_error_rad", "dip_precision_score")
         errors = torch.stack([info[key] for key in error_keys], dim=-1).tolist()
         finished = active & (task_done.cpu() | terminated | truncated | at_step_limit)
 
@@ -44,10 +44,12 @@ class PipettingEvaluation:
             episode = self.episodes[self.batch_start + env_index]
             stage_before = STAGES[episode["completed_stages"]]
             count = completed[env_index]
-            milestone = None
-            if count > episode["completed_stages"]:
-                milestone = stage_before
-                episode["stage_completed_at_step"][milestone] = step
+            # A skip completes a required stage and credits the waypoints before it.
+            completed_now = list(STAGES[episode["completed_stages"]:count])
+            for stage in completed_now:
+                episode["stage_completed_at_step"][stage] = step
+            milestone = completed_now[-1] if completed_now else None
+            credited_waypoints = completed_now[:-1]
             next_stage = STAGES[count] if count < len(STAGES) else None
             success = bool(geometric_success[env_index])
             failure = bool(failed[env_index])
@@ -70,7 +72,8 @@ class PipettingEvaluation:
             self.step_log.write(json.dumps({
                 "episode_index": episode["episode_index"], "env_index": env_index,
                 "step": step, "stage_before": stage_before, "next_stage": next_stage,
-                "milestone": milestone, "completed_stages": count, "hold_steps": hold[env_index],
+                "milestone": milestone, "credited_waypoints": credited_waypoints,
+                "completed_stages": count, "hold_steps": hold[env_index],
                 "stage_conditions_met": conditions_met[env_index],
                 "geometric_success": success, "failure": failure, "timed_out": timed_out,
                 "end_reason": end_reason,

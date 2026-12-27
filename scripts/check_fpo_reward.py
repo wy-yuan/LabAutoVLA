@@ -38,7 +38,6 @@ def main(cfg):
         sys.modules[spec.name] = workflow_module
         spec.loader.exec_module(workflow_module)
         create_workflow_executor = workflow_module.create_workflow_executor
-        from vla.training.fpo_rollout import timeout_cost
         from vla.training.pipetting_reward import PipettingReward, PipettingRewardConfig, STAGES
 
         ec = parse_env_cfg(cfg.task.id, device=cfg.mode.device, num_envs=1)
@@ -81,10 +80,12 @@ def main(cfg):
                 terminal = bool(done.any()) or bool(term.any())
                 timed_out = not terminal and (bool(trunc.any()) or step + 1 == cfg.mode.max_steps)
                 if timed_out:
-                    deadline_cost = float(timeout_cost(torch.tensor(total, dtype=torch.float64), reward.cfg.timeout_penalty))
+                    deadline_cost = reward.cfg.timeout_penalty
                     total -= deadline_cost
-                if bool(info["milestone"][0]):
-                    event = {"step": step + 1, "completed": STAGES[int(reward.stage[0]) - 1]}
+                stage_now = int(reward.stage[0])
+                for index in range(stage_now - int(info["milestones"][0]), stage_now):
+                    event = {"step": step + 1, "completed": STAGES[index],
+                             "credited_by_skip": bool(info["waypoint_skipped"][0]) and index < stage_now - 1}
                     events.append(event)
                     print(event, flush=True)
                 if step % 100 == 0:

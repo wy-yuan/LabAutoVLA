@@ -9,9 +9,17 @@ import torch
 from .fpo import chunk_gae
 
 
-def timeout_cost(episode_return: torch.Tensor, penalty: float) -> torch.Tensor:
-    """Charge the timeout penalty and cancel any positive undiscounted return."""
-    return episode_return.clamp_min(0) + penalty
+def summarize_timeouts(diagnoses):
+    """Group final-step diagnoses by stuck stage: mean errors, fraction unmet."""
+    groups = {}
+    for item in diagnoses:
+        groups.setdefault(item["stage"], []).append(item)
+    return {stage: {
+        "count": len(items),
+        **{key: sum(x["errors"][key] for x in items) / len(items) for key in items[0]["errors"]},
+        "unmet_fraction": {key: sum(x["unmet"][key] for x in items) / len(items)
+                           for key in items[0]["unmet"]},
+    } for stage, items in groups.items()}
 
 
 def hold_actions(actions, state, active):
@@ -50,8 +58,10 @@ class ChunkCollector:
         episode_steps = torch.zeros(n, device=device, dtype=torch.long)
         progress_total = torch.zeros(n, device=device)
         penalty_total = torch.zeros(n, device=device)
+        precision_total = torch.zeros(n, device=device)
         timeout_total = torch.zeros(n, device=device)
         timed_out = torch.zeros_like(active)
+        timeout_diagnoses = []
         records = []
         step = 0
         while step < self.max_steps and active.any():
@@ -64,10 +74,8 @@ class ChunkCollector:
             if not torch.isfinite(sample[active.to(sample.device)]).all() or not torch.isfinite(actions[active.to(actions.device)]).all():
                 raise FloatingPointError("Non-finite sampled action")
             if training:
+                # Behavior CFM losses are computed in update() from these stored draws.
                 noise, time = self.actor.draw_loss_samples(sample, self.mc_samples)
-                old_loss = self.actor.losses(batch, sample, noise, time)
-                if not torch.isfinite(old_loss[active.to(old_loss.device)]).all():
-                    raise FloatingPointError("Non-finite behavior CFM loss")
             rewards = torch.zeros(n, device=device)
             durations = torch.zeros(n, device=device, dtype=torch.long)
             terminated = torch.zeros_like(active)
@@ -81,16 +89,23 @@ class ChunkCollector:
                 reward, task_term, reward_info = self.reward.step(raw, executing)
                 progress_total += reward_info.get("progress", 0)
                 penalty_total += reward_info.get("penalty", 0)
+                precision_total += reward_info.get("dip_precision", 0)
                 step += 1
                 term = (torch.as_tensor(env_term, device=device).bool().flatten() | task_term) & executing
                 timeout = torch.as_tensor(env_trunc, device=device).bool().flatten() & executing & ~term
                 if step >= self.max_steps:
                     timeout |= executing & ~term
                 reward = reward * executing
-                cost = torch.where(timeout, timeout_cost(episode_returns + reward, self.timeout_penalty), 0.0)
+                # Keep earned progress: it telescopes within once-only stages, so
+                # stalling cannot farm it, and a deeper timeout scores higher.
+                cost = timeout * self.timeout_penalty
                 reward = reward - cost
                 timeout_total += cost
                 timed_out |= timeout
+                if timeout.any():
+                    # Record now: finished envs keep simulating under hold commands.
+                    diagnoses = self.reward.diagnose(raw)
+                    timeout_diagnoses += [diagnoses[i] for i in timeout.nonzero().flatten().tolist()]
                 rewards += (self.gamma ** durations) * reward
                 episode_returns += reward
                 durations += executing.long()
@@ -108,7 +123,7 @@ class ChunkCollector:
                 records.append({
                     "batch": {key: value.cpu() for key, value in batch.items()},
                     "actions": sample.cpu(), "noise": noise.transpose(0, 1).cpu(),
-                    "time": time.transpose(0, 1).cpu(), "old_loss": old_loss.cpu(),
+                    "time": time.transpose(0, 1).cpu(),
                     "features": features.cpu(), "values": values.cpu(),
                     "next_values": next_values.cpu(), "rewards": rewards.cpu(),
                     "durations": durations.cpu(), "terminated": terminated.cpu(),
@@ -124,7 +139,9 @@ class ChunkCollector:
             "mean_completed_stages": float(self.reward.stage.float().mean()),
             "progress_reward": float(progress_total.mean()),
             "motion_penalty": float(penalty_total.mean()),
+            "dip_precision_reward": float(precision_total.mean()),
             "timeout_penalty": float(timeout_total.mean()),
+            "timeout_by_stage": summarize_timeouts(timeout_diagnoses),
         }
         if not training:
             return None, metrics
@@ -136,9 +153,11 @@ class ChunkCollector:
         )
         valid_flat = stack("valid").flatten()
         data = {key: torch.cat([r[key] for r in records])[valid_flat] for key in (
-            "actions", "noise", "time", "old_loss", "features", "values", "durations")}
+            "actions", "noise", "time", "features", "values", "durations")}
         data["batch"] = {key: torch.cat([r["batch"][key] for r in records])[valid_flat]
                          for key in records[0]["batch"]}
         data["advantage"] = adv.flatten()[valid_flat]
         data["returns"] = returns.flatten()[valid_flat]
+        # Records are [decision][env]; each env runs one episode per collect().
+        data["env"] = torch.arange(n).repeat(len(records))[valid_flat]
         return data, metrics
